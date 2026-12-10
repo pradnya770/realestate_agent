@@ -229,6 +229,19 @@ class VoiceAgentSession:
     async def speak(self, text: str):
         api_key  = os.getenv("ELEVENLABS_API_KEY", "")
         voice_id = os.getenv("ELEVENLABS_VOICE_ID", "cgSgspJ2msm6clMCkdW9")
+        model_id = os.getenv("ELEVENLABS_MODEL", "eleven_multilingual_v2")
+        try:
+            stability = float(os.getenv("ELEVENLABS_STABILITY", "0.5"))
+            similarity_boost = float(os.getenv("ELEVENLABS_SIMILARITY_BOOST", "0.75"))
+            style = float(os.getenv("ELEVENLABS_STYLE", "0.3"))
+        except ValueError:
+            logger.error("[ElevenLabs] Invalid voice setting; using defaults")
+            stability = 0.5
+            similarity_boost = 0.75
+            style = 0.3
+        use_speaker_boost = os.getenv(
+            "ELEVENLABS_USE_SPEAKER_BOOST", "true"
+        ).strip().lower() in {"1", "true", "yes", "on"}
 
         if not api_key:
             logger.error("[ElevenLabs] ELEVENLABS_API_KEY missing; using OpenAI TTS")
@@ -243,12 +256,12 @@ class VoiceAgentSession:
         }
         payload = {
             "text": text,
-            "model_id": "eleven_multilingual_v2",
+            "model_id": model_id,
             "voice_settings": {
-                "stability": 0.5,
-                "similarity_boost": 0.75,
-                "style": 0.3,
-                "use_speaker_boost": True,
+                "stability": stability,
+                "similarity_boost": similarity_boost,
+                "style": style,
+                "use_speaker_boost": use_speaker_boost,
             },
         }
 
