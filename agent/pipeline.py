@@ -29,10 +29,21 @@ def detect_language(text: str) -> str:
     """Choose a response-language hint from the caller's latest utterance."""
     devanagari_count = len(re.findall(r'[\u0900-\u097F]', text))
     latin_count = len(re.findall(r'[A-Za-z]', text))
-    marathi_markers = ("मला", "आहे", "पाहिजे", "तुम्ही", "काय", "मला")
+    marathi_markers = (
+        "मला", "आहे", "पाहिजे", "तुम्ही", "काय", "आम्ही", "नाही",
+        "घर", "झाले", "हवे", "पुने", "सांग",
+        "mala", "ahe", "pahije", "tumhi", "kay", "aamhi", "nahi",
+    )
+    hindi_markers = (
+        "मुझे", "है", "चाहिए", "आप", "क्या", "में", "हूं",
+        "mujhe", "chahiye", "hain", "hai", "aap", "kya", "main",
+    )
 
-    if any(marker in text for marker in marathi_markers):
+    lowered = text.lower()
+    if any(marker.lower() in text for marker in marathi_markers):
         return "Marathi"
+    if any(marker.lower() in lowered for marker in hindi_markers):
+        return "Hindi"
     if latin_count >= 4 and latin_count > devanagari_count * 1.5:
         return "English"
     if devanagari_count:
@@ -167,9 +178,28 @@ class VoiceAgentSession:
     # ── OpenAI LLM ───────────────────────────────────────────────────────────
 
     async def handle_user_message(self, text: str):
-        if text != "__START__" and not self.language_locked:
-            self.current_language = detect_language(text)
-            self.language_locked = True
+        if text == "__START__":
+            greeting = (
+                f"Hello! I'm {os.getenv('AGENT_NAME', 'Srishti')} from "
+                f"{os.getenv('AGENCY_NAME', 'Sunrise Properties')}. "
+                "How can I help you today?"
+            )
+            self.current_language = "English"
+            self.transcript.append({"role": "assistant", "content": greeting})
+            self.conversation_history.append({"role": "assistant", "content": greeting})
+            await self.safe_send({
+                "type": "transcript", "role": "assistant", "text": greeting
+            })
+            await self.speak(greeting)
+            return
+
+        detected_language = detect_language(text)
+        if detected_language != self.current_language:
+            logger.info(
+                f"[Language] Switching from {self.current_language} "
+                f"to {detected_language}"
+            )
+        self.current_language = detected_language
 
         self.transcript.append({"role": "user", "content": text})
         self.conversation_history.append({"role": "user", "content": text})
