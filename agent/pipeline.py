@@ -231,8 +231,8 @@ class VoiceAgentSession:
         voice_id = os.getenv("ELEVENLABS_VOICE_ID", "cgSgspJ2msm6clMCkdW9")
 
         if not api_key:
-            logger.error("[ElevenLabs] ELEVENLABS_API_KEY missing")
-            await self.safe_send({"type": "audio_end"})
+            logger.error("[ElevenLabs] ELEVENLABS_API_KEY missing; using OpenAI TTS")
+            await self._speak_openai(text)
             return
 
         self.is_speaking = True
@@ -266,7 +266,7 @@ class VoiceAgentSession:
                         logger.error(
                             f"[ElevenLabs] HTTP {resp.status_code}: {detail}"
                         )
-                        await self.safe_send({"type": "audio_end"})
+                        await self._speak_openai(text)
                         return
                     async for chunk in resp.aiter_bytes(4096):
                         if chunk and self.is_active:
@@ -284,9 +284,56 @@ class VoiceAgentSession:
                 logger.error(f"[ElevenLabs] HTTP {e.response.status_code}: {e.response.text}")
             except Exception:
                 logger.error(f"[ElevenLabs] HTTP {e.response.status_code} (body unreadable)")
-            await self.safe_send({"type": "audio_end"})
+            await self._speak_openai(text)
         except Exception as e:
             logger.error(f"[TTS] Error: {e}")
+            await self._speak_openai(text)
+        finally:
+            self.is_speaking = False
+            self.ignore_transcripts_until = time.monotonic() + 0.6
+
+    async def _speak_openai(self, text: str):
+        api_key = os.getenv("OPENAI_API_KEY", "")
+        if not api_key:
+            logger.error("[OpenAI TTS] OPENAI_API_KEY missing")
+            await self.safe_send({"type": "audio_end"})
+            return
+
+        self.is_speaking = True
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                async with client.stream(
+                    "POST",
+                    "https://api.openai.com/v1/audio/speech",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": os.getenv("OPENAI_TTS_MODEL", "tts-1"),
+                        "voice": os.getenv("OPENAI_TTS_VOICE", "nova"),
+                        "input": text,
+                        "response_format": "mp3",
+                    },
+                ) as resp:
+                    if resp.is_error:
+                        body = await resp.aread()
+                        detail = body.decode("utf-8", errors="replace")
+                        logger.error(f"[OpenAI TTS] HTTP {resp.status_code}: {detail}")
+                        await self.safe_send({"type": "audio_end"})
+                        return
+
+                    async for chunk in resp.aiter_bytes(4096):
+                        if chunk and self.is_active:
+                            await self.safe_send({
+                                "type": "audio",
+                                "data": base64.b64encode(chunk).decode()
+                            })
+
+            await self.safe_send({"type": "audio_end"})
+            logger.info(f"[OpenAI TTS] Done: {text[:50]}")
+        except Exception as e:
+            logger.error(f"[OpenAI TTS] Error: {e}")
             await self.safe_send({"type": "audio_end"})
         finally:
             self.is_speaking = False
