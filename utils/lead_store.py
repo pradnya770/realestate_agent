@@ -42,12 +42,15 @@ async def save_lead(lead: Lead) -> None:
     leads = []
     if LEADS_FILE.exists():
         try:
-            leads = json.loads(LEADS_FILE.read_text())
+            leads = json.loads(LEADS_FILE.read_text(encoding="utf-8"))
         except Exception:
             leads = []
 
     leads.append(lead.model_dump())
-    LEADS_FILE.write_text(json.dumps(leads, ensure_ascii=False, indent=2))
+    LEADS_FILE.write_text(
+        json.dumps(leads, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     logger.info(f"[LeadStore] Saved lead for call {lead.call_sid}")
 
     # ── Supabase integration (uncomment when ready) ──────────────

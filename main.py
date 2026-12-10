@@ -31,6 +31,8 @@ async def websocket_endpoint(websocket: WebSocket):
         await session.send_greeting()
         while True:
             message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
             if "bytes" in message:
                 await session.send_audio_to_deepgram(message["bytes"])
             elif "text" in message:
@@ -148,7 +150,7 @@ async function startCall(){
   ws.onopen=async()=>{
     isConn=true;isConnecting=false;setState('listening');lg('Connected','ok');
     await startMic();
-    startBrowserSR();
+    // Speech recognition runs server-side through Deepgram.
   };
 
   ws.onmessage=async(e)=>{
@@ -310,5 +312,5 @@ async def get_leads():
     from pathlib import Path
     f=Path("leads.json")
     if not f.exists():return{"leads":[],"count":0}
-    leads=json.loads(f.read_text())
+    leads=json.loads(f.read_text(encoding="utf-8"))
     return{"leads":leads,"count":len(leads)}

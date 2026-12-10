@@ -8,6 +8,7 @@ import json
 import base64
 import re
 import asyncio
+import time
 import httpx
 from loguru import logger
 from deepgram import DeepgramClient, LiveTranscriptionEvents, LiveOptions
@@ -24,6 +25,21 @@ def clean_text(text: str) -> str:
     return re.sub(r'[^\x00-\x7F\u0900-\u097F\u0A00-\u0A7F\u0020-\u007E ]', '', text).strip()
 
 
+def detect_language(text: str) -> str:
+    """Choose a response-language hint from the caller's latest utterance."""
+    devanagari_count = len(re.findall(r'[\u0900-\u097F]', text))
+    latin_count = len(re.findall(r'[A-Za-z]', text))
+    marathi_markers = ("मला", "आहे", "पाहिजे", "तुम्ही", "काय", "मला")
+
+    if any(marker in text for marker in marathi_markers):
+        return "Marathi"
+    if latin_count >= 4 and latin_count > devanagari_count * 1.5:
+        return "English"
+    if devanagari_count:
+        return "Hindi"
+    return "English"
+
+
 class VoiceAgentSession:
 
     def __init__(self, session_id: str, websocket, caller_phone: str = "browser"):
@@ -34,6 +50,12 @@ class VoiceAgentSession:
         self.conversation_history: list[dict] = []
         self.deepgram_connection = None
         self.is_active    = True
+        self.is_processing = False
+        self.is_speaking = False
+        self.ignore_transcripts_until = 0.0
+        self.pending_transcript_parts: list[str] = []
+        self.current_language = "English"
+        self.language_locked = False
         self.system_prompt = get_system_prompt()
         self._ws_lock = asyncio.Lock()  # Ensure single WS send at a time
 
@@ -49,16 +71,6 @@ class VoiceAgentSession:
     # ── Deepgram STT ──────────────────────────────────────────────────────────
 
     async def start_deepgram(self):
-        # DISABLED for the demo — browser Web Speech API (startBrowserSR in
-        # main.py) already handles STT client-side and sends recognized text
-        # as `text_input`. Running Deepgram at the same time double-transcribes
-        # every utterance (and can pick up the agent's own TTS through the mic,
-        # feeding it back into the conversation). Do NOT remove this early
-        # return without also removing the browser SR path in main.py.
-        logger.info("[Deepgram] Skipped — using browser Web Speech STT instead")
-        return
-        # --- unreachable below until Deepgram is deliberately re-enabled ---
-
         api_key = os.getenv("DEEPGRAM_API_KEY", "")
         if not api_key:
             logger.error("[Deepgram] DEEPGRAM_API_KEY missing")
@@ -66,11 +78,11 @@ class VoiceAgentSession:
 
         dg_client = DeepgramClient(api_key)
         options = LiveOptions(
-            model="nova-2",
-            language="hi",
+            model=os.getenv("DEEPGRAM_MODEL", "nova-3"),
+            language="multi",
             smart_format=True,
             interim_results=True,
-            utterance_end_ms=1200,
+            utterance_end_ms=2200,
             vad_events=True,
             encoding="linear16",
             sample_rate=16000,
@@ -81,6 +93,10 @@ class VoiceAgentSession:
 
         async def on_transcript(self_dg, result, **kwargs):
             try:
+                now = time.monotonic()
+                if (self.is_processing or self.is_speaking or
+                        now < self.ignore_transcripts_until):
+                    return
                 sentence = result.channel.alternatives[0].transcript
                 if not sentence:
                     return
@@ -89,12 +105,41 @@ class VoiceAgentSession:
                         "type": "interim", "text": sentence
                     })
                     return
-                logger.info(f"[STT] User: {sentence}")
-                await self.handle_user_message(sentence)
+
+                # Deepgram's is_final marks a segment, not necessarily the
+                # end of the person's turn. Buffer it until UtteranceEnd.
+                self.pending_transcript_parts.append(sentence)
+
             except Exception as e:
                 logger.error(f"[STT] Error: {e}")
 
+        async def respond_to_pending():
+            now = time.monotonic()
+            if (self.is_processing or self.is_speaking or
+                    now < self.ignore_transcripts_until):
+                return
+
+            text = " ".join(self.pending_transcript_parts).strip()
+            self.pending_transcript_parts.clear()
+            if not text:
+                return
+
+            logger.info(f"[STT] User: {text}")
+            self.is_processing = True
+            try:
+                await self.handle_user_message(text)
+            finally:
+                self.is_processing = False
+                self.ignore_transcripts_until = time.monotonic() + 0.6
+
+        async def on_utterance_end(self_dg, utterance_end, **kwargs):
+            try:
+                await respond_to_pending()
+            except Exception as e:
+                logger.error(f"[STT] Utterance end error: {e}")
+
         self.deepgram_connection.on(LiveTranscriptionEvents.Transcript, on_transcript)
+        self.deepgram_connection.on(LiveTranscriptionEvents.UtteranceEnd, on_utterance_end)
 
         try:
             await self.deepgram_connection.start(options)
@@ -110,7 +155,9 @@ class VoiceAgentSession:
             })
 
     async def send_audio_to_deepgram(self, audio_bytes: bytes):
-        # No-op while Deepgram is disabled — self.deepgram_connection stays None.
+        # Keep sending audio continuously so Deepgram does not close the
+        # stream for inactivity. STT results are filtered while the agent is
+        # processing or speaking in on_transcript().
         if self.deepgram_connection:
             try:
                 await self.deepgram_connection.send(audio_bytes)
@@ -120,6 +167,10 @@ class VoiceAgentSession:
     # ── OpenAI LLM ───────────────────────────────────────────────────────────
 
     async def handle_user_message(self, text: str):
+        if text != "__START__" and not self.language_locked:
+            self.current_language = detect_language(text)
+            self.language_locked = True
+
         self.transcript.append({"role": "user", "content": text})
         self.conversation_history.append({"role": "user", "content": text})
 
@@ -136,7 +187,11 @@ class VoiceAgentSession:
             client = AsyncOpenAI(api_key=api_key)
             response = await client.responses.create(
                 model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-                instructions=self.system_prompt,
+                instructions=(
+                    self.system_prompt
+                    + f"\nCURRENT CALLER LANGUAGE: {self.current_language}. "
+                    "Reply in that language unless the caller clearly switches."
+                ),
                 input=self.conversation_history,
                 max_output_tokens=300,
             )
@@ -180,6 +235,8 @@ class VoiceAgentSession:
             await self.safe_send({"type": "audio_end"})
             return
 
+        self.is_speaking = True
+
         headers = {
             "xi-api-key": api_key,
             "Content-Type": "application/json",
@@ -203,7 +260,14 @@ class VoiceAgentSession:
                     headers=headers,
                     json=payload,
                 ) as resp:
-                    resp.raise_for_status()
+                    if resp.is_error:
+                        body = await resp.aread()
+                        detail = body.decode("utf-8", errors="replace")
+                        logger.error(
+                            f"[ElevenLabs] HTTP {resp.status_code}: {detail}"
+                        )
+                        await self.safe_send({"type": "audio_end"})
+                        return
                     async for chunk in resp.aiter_bytes(4096):
                         if chunk and self.is_active:
                             await self.safe_send({
@@ -224,6 +288,9 @@ class VoiceAgentSession:
         except Exception as e:
             logger.error(f"[TTS] Error: {e}")
             await self.safe_send({"type": "audio_end"})
+        finally:
+            self.is_speaking = False
+            self.ignore_transcripts_until = time.monotonic() + 0.6
 
     # ── Greeting ──────────────────────────────────────────────────────────────
 
